@@ -20,7 +20,7 @@ PCB markings: Ersatzteil-Nr. 111 147, Sach-Nr. 217 438.
   | [74LS244]? [74LS245]? [74LS244]?                      [74LS374] [74LS374] [74LS374]?         |
   |=== edge connector 01 (31pin)================================edge connector 02 (49 pin)=======|
 
-TODO: Peripheral decoding is incomplete: Coin acceptor/hopper, buttons, motor control unit. Clock frequency has to be validated on the board. Identify external inerrupt source for F3853.
+TODO: Peripheral decoding is incomplete: hopper, buttons, motor control unit. Clock frequency has to be validated on the board. Identify external inerrupt source for F3853.
 
 *******************************************************************************/
 
@@ -38,6 +38,20 @@ TODO: Peripheral decoding is incomplete: Coin acceptor/hopper, buttons, motor co
 
 namespace {
 
+struct coin_lanes
+{
+	u8 a_group, a_bit;
+	u8 b_group, b_bit;
+};
+
+constexpr coin_lanes COIN_LANES[4] =
+{
+	{ 2, 6, 1, 4 }, // 10 Pf
+	{ 2, 4, 2, 5 }, // 1 DM
+	{ 2, 3, 1, 0 }, // 2 DM
+	{ 2, 2, 1, 1 }  // 5 DM
+};
+
 class nsmf8_state : public driver_device
 {
 public:
@@ -52,6 +66,8 @@ public:
 
 	void nsmf8(machine_config &config) ATTR_COLD;
 
+	DECLARE_INPUT_CHANGED_MEMBER(coin_inserted);
+
 protected:
 	virtual void machine_start() override ATTR_COLD;
 
@@ -64,10 +80,19 @@ private:
 
 	u8 m_digit_select = 7;
 	u8 m_segments[2] = { 0xff, 0xff };
+	u8 m_port1 = 0xff;
+	u8 m_inputs[4] = { 0, 0, 0, 0 };
 
+	emu_timer *m_coin_timer = nullptr;
+	u8 m_coin_type = 0;
+	u8 m_coin_step = 0;
+	bool m_coin_active = false;
 
 	u8 m_risk_ladder_data = 0;
 
+
+	TIMER_CALLBACK_MEMBER(coin_step);
+	void set_coin_lanes(u8 state);
 
 	void nsmf8_mem(address_map &map) ATTR_COLD;
 	void nsmf8_io(address_map &map) ATTR_COLD;
@@ -86,7 +111,14 @@ void nsmf8_state::machine_start()
 {
 	save_item(NAME(m_digit_select));
 	save_item(NAME(m_segments));
+	save_item(NAME(m_port1));
+	save_item(NAME(m_inputs));
+	save_item(NAME(m_coin_type));
+	save_item(NAME(m_coin_step));
+	save_item(NAME(m_coin_active));
 	save_item(NAME(m_risk_ladder_data));
+
+	m_coin_timer = timer_alloc(FUNC(nsmf8_state::coin_step), this);
 	machine().save().register_postload(save_prepost_delegate(FUNC(nsmf8_state::update_risk_lamps), this));
 	update_risk_lamps();
 }
@@ -113,16 +145,67 @@ void nsmf8_state::nsmf8_io(address_map &map)
 }
 
 /*******************************************************************************
-    Input Ports (placeholder - to be filled based on actual hardware)
+    Input Ports
 *******************************************************************************/
 
 static INPUT_PORTS_START( nsmf8 )
-
+	PORT_START("COINS")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_COIN1 ) PORT_NAME("Coin 10 Pf") PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(nsmf8_state::coin_inserted), 0)
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_COIN2 ) PORT_NAME("Coin 1 DM") PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(nsmf8_state::coin_inserted), 1)
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_COIN3 ) PORT_NAME("Coin 2 DM") PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(nsmf8_state::coin_inserted), 2)
+	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_COIN4 ) PORT_NAME("Coin 5 DM") PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(nsmf8_state::coin_inserted), 3)
 INPUT_PORTS_END
 
 
+INPUT_CHANGED_MEMBER(nsmf8_state::coin_inserted)
+{
+	if (newval && !m_coin_active)
+	{
+		m_coin_type = param;
+		m_coin_step = 0;
+		m_coin_active = true;
+		m_coin_timer->adjust(attotime::zero);
+	}
+}
+
+void nsmf8_state::set_coin_lanes(u8 state)
+{
+	// state bit 0 = line A, bit 1 = line B
+	coin_lanes const &lanes = COIN_LANES[m_coin_type];
+
+	auto const set_lane = [this] (u8 group, u8 bit, bool on)
+	{
+		if (on)
+			m_inputs[group] |= 1U << bit;
+		else
+			m_inputs[group] &= u8(~(1U << bit));
+	};
+
+	set_lane(lanes.a_group, lanes.a_bit, BIT(state, 0));
+	set_lane(lanes.b_group, lanes.b_bit, BIT(state, 1));
+}
+
+TIMER_CALLBACK_MEMBER(nsmf8_state::coin_step)
+{
+	// B first, then both, then A. Each step has to be short (about four 60 Hz frames).
+	static constexpr u8 STEPS[3] = { 0b10, 0b11, 0b01 };
+
+	if (m_coin_step < std::size(STEPS))
+	{
+		set_coin_lanes(STEPS[m_coin_step++]);
+		m_coin_timer->adjust(attotime::from_msec(67));
+	}
+	else
+	{
+		set_coin_lanes(0);
+		m_coin_active = false;
+	}
+}
+
 void nsmf8_state::port1_w(u8 data)
 {
+	m_port1 = data;
+
 	// BIT 6 = clock, bits 0-2 = command
 	u8 const command = BIT(~data, 0, 3);
 
@@ -138,14 +221,16 @@ void nsmf8_state::port1_w(u8 data)
 
 u8 nsmf8_state::port1_r()
 {
-	u8 const data = m_earom->data_r() << 4;
-	return data;
+	// Port pins read back as the output latch, wire-ANDed with external drivers.
+	// Bit 4 is shared with the EAROM data line.
+	return m_port1 & (0xef | (m_earom->data_r() << 4));
 }
 
 u8 nsmf8_state::port0_r()
 {
-	// TODO: bit 3 is the undervoltage input, other bits are unidentified.
-	return 0x00;
+	// Port 1 bits 3-4 select the input group.
+	// service input, other bits are unidentified.
+	return m_inputs[BIT(m_port1, 3, 2)];
 }
 
 void nsmf8_state::digit_select_w(u8 data)
@@ -165,12 +250,17 @@ void nsmf8_state::update_display()
 	// The ROM scans seven positions on the first bus. Only positions 4/5
 	// on the second bus carry the two-digit Chancen counter.
 	// Outputs 0-2: special counter, 3-4: chance, 5-8: coins.
-	static constexpr u8 DIGIT_MAP[7] = { 8u, 7u, 2u, 6u, 1u, 5u, 0u };
+	// The ROM scans the four-digit credit on the even selects and the three-digit
+	// special counter on the odd selects. Within each group a higher select is the
+	// more significant digit, and the layout puts the least significant digit at the
+	// highest output number (rightmost).
+	static constexpr u8 DIGIT_MAP[7] = { 8u, 2u, 7u, 1u, 6u, 0u, 5u };
 	u16 rows = 0;
 	if (m_digit_select < 7)
 		rows = 1U << DIGIT_MAP[m_digit_select];
 	m_display->matrix_partial(0, 3, rows, ~m_segments[0] & 0x7f);
-	m_display->matrix_partial(5, 4, rows >> 5, ~m_segments[0] & 0x7f);
+	// Only the four credit digits have a decimal point (bit 7, active low in the ROM).
+	m_display->matrix_partial(5, 4, rows >> 5, ~m_segments[0] & 0xff);
 	rows = 0;
 	if (m_digit_select == 4 || m_digit_select == 5)
 		rows = 1U << (m_digit_select == 4 ? 4 : 3);
@@ -212,8 +302,9 @@ void nsmf8_state::nsmf8(machine_config &config)
 
 	ER1400(config, m_earom);
 
-	PWM_DISPLAY(config, m_display).set_size(9, 7);
+	PWM_DISPLAY(config, m_display).set_size(9, 8);
 	m_display->set_segmask(0x1ff, 0x7f);
+	m_display->set_segmask(0x1e0, 0xff); // credit digits have a decimal point
 	config.set_default_layout(layout_nsmf8);
 }
 
