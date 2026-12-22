@@ -20,10 +20,13 @@ PCB markings: Ersatzteil-Nr. 111 147, Sach-Nr. 217 438.
   | [74LS244]? [74LS245]? [74LS244]?                      [74LS374] [74LS374] [74LS374]?         |
   |=== edge connector 01 (31pin)================================edge connector 02 (49 pin)=======|
 
-TODO: Peripheral decoding is incomplete: hopper, buttons, motor control unit. Clock frequency has to be validated on the board. Identify external inerrupt source for F3853.
+TODO: Peripheral decoding is incomplete: Hopper, latch at 0x9000, buttons. Disc channel, slot layout. Clock frequency has to be validated on the board. Identify external inerrupt source for F3853.
 
 *******************************************************************************/
 
+#define LOG_MOTOR (1U << 1)
+
+//#define VERBOSE (LOG_GENERAL | LOG_MOTOR)
 #include "emu.h"
 
 #include "cpu/f8/f8.h"
@@ -32,6 +35,8 @@ TODO: Peripheral decoding is incomplete: hopper, buttons, motor control unit. Cl
 #include "machine/er1400.h"
 #include "machine/f3853.h"
 #include "video/pwm.h"
+
+#include <algorithm>
 
 #include "nsmf8.lh"
 #include "rtduplex.lh"
@@ -51,6 +56,42 @@ constexpr coin_lanes COIN_LANES[4] =
 	{ 2, 3, 1, 0 }, // 2 DM
 	{ 2, 2, 1, 1 }  // 5 DM
 };
+
+// Estimated disc geometry and dynamics. An angle is a fraction of a revolution in units of
+// 2^-32, a velocity is the angle change per millisecond.
+constexpr u32 DISC_DETENTS = 12;            // one per symbol
+constexpr u32 DISC_SLOTS = 12;              // slots per revolution on both opto tracks
+constexpr u32 DISC_PHASE_HI = 0x4000'0000;  // a detent lies in the middle of a slot
+constexpr u32 DISC_PHASE_LO = 0x4000'0000;
+constexpr s32 DISC_SPEED = s32((u64(1) << 32) * 2 / 1'000);   // two revolutions per second
+
+// The ROM only kicks the top disc for about 80 ms to flip between bell and crown, which has
+// to move it by one detent, so it is driven more softly than the other discs.
+constexpr s32 DISC_ACCEL[4] = { DISC_SPEED / 60, DISC_SPEED / 60, DISC_SPEED / 60, DISC_SPEED / 120 };
+constexpr s32 DISC_BRAKE[4] = { DISC_SPEED / 50, DISC_SPEED / 50, DISC_SPEED / 50, DISC_SPEED / 120 };
+
+constexpr s32 move_towards(s32 value, s32 target, s32 step)
+{
+	return (value < target) ? std::min(value + step, target) : std::max(value - step, target);
+}
+
+constexpr u32 nearest_detent(u32 angle)
+{
+	u64 const detent = ((u64(angle) * DISC_DETENTS) + (u64(1) << 31)) >> 32;
+	return u32((detent << 32) / DISC_DETENTS);
+}
+
+constexpr double disc_position(u32 angle)
+{
+	return angle * (DISC_DETENTS / 4294967296.0);
+}
+
+// A slot lets the light through, so the photo transistor conducts and the bit is set.
+constexpr u8 disc_optos(u32 angle)
+{
+	u32 const slot = u32(u64(angle) * DISC_SLOTS);
+	return (((slot + DISC_PHASE_HI) < 0x8000'0000) ? 0x02 : 0x00) | (((slot + DISC_PHASE_LO) < 0x8000'0000) ? 0x01 : 0x00);
+}
 
 class nsmf8_state : public driver_device
 {
@@ -90,9 +131,16 @@ private:
 
 	u8 m_risk_ladder_data = 0;
 
+	u8 m_motor_lines = 0xff;
+	u32 m_disc_angle[4] = { 0, 0, 0, 0 };
+	s32 m_disc_velocity[4] = { 0, 0, 0, 0 };
+
 
 	TIMER_CALLBACK_MEMBER(coin_step);
 	void set_coin_lanes(u8 state);
+
+	TIMER_CALLBACK_MEMBER(motor_tick);
+	void motor_lines_w(u8 data);
 
 	void nsmf8_mem(address_map &map) ATTR_COLD;
 	void nsmf8_io(address_map &map) ATTR_COLD;
@@ -117,8 +165,12 @@ void nsmf8_state::machine_start()
 	save_item(NAME(m_coin_step));
 	save_item(NAME(m_coin_active));
 	save_item(NAME(m_risk_ladder_data));
+	save_item(NAME(m_motor_lines));
+	save_item(NAME(m_disc_angle));
+	save_item(NAME(m_disc_velocity));
 
 	m_coin_timer = timer_alloc(FUNC(nsmf8_state::coin_step), this);
+	timer_alloc(FUNC(nsmf8_state::motor_tick), this)->adjust(attotime::from_msec(1), 0, attotime::from_msec(1));
 	machine().save().register_postload(save_prepost_delegate(FUNC(nsmf8_state::update_risk_lamps), this));
 	update_risk_lamps();
 }
@@ -130,6 +182,7 @@ void nsmf8_state::machine_start()
 void nsmf8_state::nsmf8_mem(address_map &map)
 {
 	map(0x0000, 0x17ff).rom().region("maincpu", 0);
+	map(0x0000, 0x0000).w(FUNC(nsmf8_state::motor_lines_w));
 	map(0x0800, 0x0800).w(FUNC(nsmf8_state::segments_w<0>));
 	map(0x3000, 0x3000).lw8(NAME([this](u8 data) { segments_w<1>(data); }));
 	map(0x5000, 0x5000).w(FUNC(nsmf8_state::digit_select_w));
@@ -200,6 +253,41 @@ TIMER_CALLBACK_MEMBER(nsmf8_state::coin_step)
 		set_coin_lanes(0);
 		m_coin_active = false;
 	}
+}
+
+void nsmf8_state::motor_lines_w(u8 data)
+{
+	if (data != m_motor_lines)
+	{
+		LOGMASKED(LOG_MOTOR, "%s: motor lines %02x, discs at %.2f %.2f %.2f %.2f detents\n", machine().describe_context(), data,
+				disc_position(m_disc_angle[0]), disc_position(m_disc_angle[1]), disc_position(m_disc_angle[2]), disc_position(m_disc_angle[3]));
+	}
+	m_motor_lines = data;
+}
+
+TIMER_CALLBACK_MEMBER(nsmf8_state::motor_tick)
+{
+	u8 optos = 0;
+	for (u32 i = 0; i < 4; i++)
+	{
+		bool const select = BIT(m_motor_lines, 2 * i + 1);
+		bool const strobe = BIT(m_motor_lines, 2 * i);
+
+		s32 target = 0;
+		if (!strobe)
+			target = select ? -DISC_SPEED : DISC_SPEED;
+
+		s32 &velocity = m_disc_velocity[i];
+		bool const against_motion = (velocity != 0) && ((velocity < 0) != (target < 0));
+		velocity = move_towards(velocity, target, ((target == 0) || against_motion) ? DISC_BRAKE[i] : DISC_ACCEL[i]);
+		m_disc_angle[i] += u32(velocity);
+
+		if (select && strobe && (velocity == 0))
+			m_disc_angle[i] = nearest_detent(m_disc_angle[i]);
+
+		optos |= u8(disc_optos(m_disc_angle[i]) << (2 * i));
+	}
+	m_inputs[3] = optos;
 }
 
 void nsmf8_state::port1_w(u8 data)
