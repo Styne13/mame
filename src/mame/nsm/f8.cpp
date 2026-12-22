@@ -20,7 +20,7 @@ PCB markings: Ersatzteil-Nr. 111 147, Sach-Nr. 217 438.
   | [74LS244]? [74LS245]? [74LS244]?                      [74LS374] [74LS374] [74LS374]?         |
   |=== edge connector 01 (31pin)================================edge connector 02 (49 pin)=======|
 
-TODO: Peripheral decoding is incomplete: Hopper, latch at 0x9000, buttons. Disc channel, slot layout. Clock frequency has to be validated on the board. Identify external inerrupt source for F3853.
+TODO: Peripheral decoding is incomplete: Hopper, latch at 0x9000, other input bits. Disc channel, slot layout. Clock frequency has to be validated on the board. Identify external inerrupt source for F3853.
 
 *******************************************************************************/
 
@@ -102,7 +102,10 @@ public:
 		m_f3853(*this, "f3853"),
 		m_earom(*this, "earom"),
 		m_display(*this, "display"),
-		m_risk_lamps(*this, "lamp_risk%u", 1U)
+		m_buttons(*this, "BUTTONS"),
+		m_risk_lamps(*this, "lamp_risk%u", 1U),
+		m_start_lamp(*this, "lamp_start"),
+		m_stop_lamp(*this, "lamp_stop")
 	{ }
 
 	void nsmf8(machine_config &config) ATTR_COLD;
@@ -117,7 +120,10 @@ private:
 	required_device<f3853_device> m_f3853;
 	required_device<er1400_device> m_earom;
 	required_device<pwm_display_device> m_display;
+	required_ioport m_buttons;
 	output_finder<13> m_risk_lamps;
+	output_finder<> m_start_lamp;
+	output_finder<> m_stop_lamp;
 
 	u8 m_digit_select = 7;
 	u8 m_segments[2] = { 0xff, 0xff };
@@ -130,6 +136,7 @@ private:
 	bool m_coin_active = false;
 
 	u8 m_risk_ladder_data = 0;
+	u8 m_lamp_data = 0;
 
 	u8 m_motor_lines = 0xff;
 	u32 m_disc_angle[4] = { 0, 0, 0, 0 };
@@ -153,6 +160,8 @@ private:
 	void update_display();
 	void risk_ladder_w(u8 data);
 	void update_risk_lamps();
+	void lamps_w(u8 data);
+	void update_lamps();
 };
 
 void nsmf8_state::machine_start()
@@ -165,6 +174,7 @@ void nsmf8_state::machine_start()
 	save_item(NAME(m_coin_step));
 	save_item(NAME(m_coin_active));
 	save_item(NAME(m_risk_ladder_data));
+	save_item(NAME(m_lamp_data));
 	save_item(NAME(m_motor_lines));
 	save_item(NAME(m_disc_angle));
 	save_item(NAME(m_disc_velocity));
@@ -173,6 +183,8 @@ void nsmf8_state::machine_start()
 	timer_alloc(FUNC(nsmf8_state::motor_tick), this)->adjust(attotime::from_msec(1), 0, attotime::from_msec(1));
 	machine().save().register_postload(save_prepost_delegate(FUNC(nsmf8_state::update_risk_lamps), this));
 	update_risk_lamps();
+	machine().save().register_postload(save_prepost_delegate(FUNC(nsmf8_state::update_lamps), this));
+	update_lamps();
 }
 
 /*******************************************************************************
@@ -184,6 +196,7 @@ void nsmf8_state::nsmf8_mem(address_map &map)
 	map(0x0000, 0x17ff).rom().region("maincpu", 0);
 	map(0x0000, 0x0000).w(FUNC(nsmf8_state::motor_lines_w));
 	map(0x0800, 0x0800).w(FUNC(nsmf8_state::segments_w<0>));
+	map(0x1800, 0x1800).w(FUNC(nsmf8_state::lamps_w));
 	map(0x3000, 0x3000).lw8(NAME([this](u8 data) { segments_w<1>(data); }));
 	map(0x5000, 0x5000).w(FUNC(nsmf8_state::digit_select_w));
 	map(0x7000, 0x7000).w(FUNC(nsmf8_state::risk_ladder_w));
@@ -207,6 +220,11 @@ static INPUT_PORTS_START( nsmf8 )
 	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_COIN2 ) PORT_NAME("Coin 1 DM") PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(nsmf8_state::coin_inserted), 1)
 	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_COIN3 ) PORT_NAME("Coin 2 DM") PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(nsmf8_state::coin_inserted), 2)
 	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_COIN4 ) PORT_NAME("Coin 5 DM") PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(nsmf8_state::coin_inserted), 3)
+
+	PORT_START("BUTTONS")
+	PORT_BIT( 0x3f, IP_ACTIVE_HIGH, IPT_UNUSED )
+	PORT_BIT( 0x40, IP_ACTIVE_HIGH, IPT_START1 ) // also stops the discs
+	PORT_BIT( 0x80, IP_ACTIVE_HIGH, IPT_GAMBLE_D_UP ) // risk ladder
 INPUT_PORTS_END
 
 
@@ -317,8 +335,11 @@ u8 nsmf8_state::port1_r()
 u8 nsmf8_state::port0_r()
 {
 	// Port 1 bits 3-4 select the input group.
-	// service input, other bits are unidentified.
-	return m_inputs[BIT(m_port1, 3, 2)];
+	u32 const group = BIT(m_port1, 3, 2);
+	u8 data = m_inputs[group];
+	if (group == 1)
+		data |= m_buttons->read();
+	return data;
 }
 
 void nsmf8_state::digit_select_w(u8 data)
@@ -373,6 +394,18 @@ void nsmf8_state::update_risk_lamps()
 
 	for (u32 lamp = 0; lamp < std::size(SELECTOR_CODES); ++lamp)
 		m_risk_lamps[lamp] = (selector == SELECTOR_CODES[lamp]);
+}
+
+void nsmf8_state::lamps_w(u8 data)
+{
+	m_lamp_data = data;
+	update_lamps();
+}
+
+void nsmf8_state::update_lamps()
+{
+	m_start_lamp = BIT(m_lamp_data, 0);
+	m_stop_lamp = BIT(m_lamp_data, 3);
 }
 
 void nsmf8_state::nsmf8(machine_config &config)
