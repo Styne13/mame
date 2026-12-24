@@ -30,13 +30,14 @@ TODO: Peripheral decoding is incomplete: Hopper, latch at 0x9000, other input bi
 #include "emu.h"
 
 #include "cpu/f8/f8.h"
-#include "logmacro.h"
 #include "machine/clock.h"
 #include "machine/er1400.h"
 #include "machine/f3853.h"
 #include "video/pwm.h"
 
 #include <algorithm>
+
+#include "logmacro.h"
 
 #include "nsmf8.lh"
 #include "rtduplex.lh"
@@ -202,7 +203,7 @@ void nsmf8_state::nsmf8_mem(address_map &map)
 	map(0x0000, 0x0000).w(FUNC(nsmf8_state::motor_lines_w));
 	map(0x0800, 0x0800).w(FUNC(nsmf8_state::segments_w<0>));
 	map(0x1800, 0x1800).w(FUNC(nsmf8_state::lamps_w));
-	map(0x3000, 0x3000).lw8(NAME([this](u8 data) { segments_w<1>(data); }));
+	map(0x3000, 0x3000).w(FUNC(nsmf8_state::segments_w<1>));
 	map(0x5000, 0x5000).w(FUNC(nsmf8_state::digit_select_w));
 	map(0x7000, 0x7000).w(FUNC(nsmf8_state::risk_ladder_w));
 }
