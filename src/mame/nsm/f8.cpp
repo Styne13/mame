@@ -20,7 +20,7 @@ PCB markings: Ersatzteil-Nr. 111 147, Sach-Nr. 217 438.
   | [74LS244]? [74LS245]? [74LS244]?                      [74LS374] [74LS374] [74LS374]?         |
   |=== edge connector 01 (31pin)================================edge connector 02 (49 pin)=======|
 
-TODO: Peripheral decoding is incomplete: Hopper, latch at 0x9000, other input bits. Disc channel, slot layout. Clock frequency has to be validated on the board. Identify external inerrupt source for F3853.
+TODO: Peripheral decoding is incomplete: Hopper, latch at 0x9000, other input bits. Top disc position after a kick. Clock frequency has to be validated on the board. Identify external inerrupt source for F3853.
 
 *******************************************************************************/
 
@@ -60,15 +60,14 @@ constexpr coin_lanes COIN_LANES[4] =
 // Estimated disc geometry and dynamics. An angle is a fraction of a revolution in units of
 // 2^-32, a velocity is the angle change per millisecond.
 constexpr u32 DISC_DETENTS = 12;            // one per symbol
-constexpr u32 DISC_SLOTS = 12;              // slots per revolution on both opto tracks
-constexpr u32 DISC_PHASE_HI = 0x4000'0000;  // a detent lies in the middle of a slot
-constexpr u32 DISC_PHASE_LO = 0x4000'0000;
 constexpr s32 DISC_SPEED = s32((u64(1) << 32) * 2 / 1'000);   // two revolutions per second
 
 // The ROM only kicks the top disc for about 80 ms to flip between bell and crown, which has
 // to move it by one detent, so it is driven more softly than the other discs.
 constexpr s32 DISC_ACCEL[4] = { DISC_SPEED / 60, DISC_SPEED / 60, DISC_SPEED / 60, DISC_SPEED / 120 };
-constexpr s32 DISC_BRAKE[4] = { DISC_SPEED / 50, DISC_SPEED / 50, DISC_SPEED / 50, DISC_SPEED / 120 };
+// The ROM commands the stop when a disc reaches its target and faults if the disc runs on, so
+// the reverse torque has to stop it within a small fraction of a detent.
+constexpr s32 DISC_BRAKE[4] = { DISC_SPEED / 2, DISC_SPEED / 2, DISC_SPEED / 2, DISC_SPEED / 60 };
 
 constexpr s32 move_towards(s32 value, s32 target, s32 step)
 {
@@ -86,11 +85,17 @@ constexpr double disc_position(u32 angle)
 	return angle * (DISC_DETENTS / 4294967296.0);
 }
 
-// A slot lets the light through, so the photo transistor conducts and the bit is set.
+// A slot lets the light through, so the photo transistor conducts and the bit is set. The
+// slot of a detent reaches a quarter of a detent to either side of it.
 constexpr u8 disc_optos(u32 angle)
 {
-	u32 const slot = u32(u64(angle) * DISC_SLOTS);
-	return (((slot + DISC_PHASE_HI) < 0x8000'0000) ? 0x02 : 0x00) | (((slot + DISC_PHASE_LO) < 0x8000'0000) ? 0x01 : 0x00);
+	u64 const position = (u64(angle) * DISC_DETENTS) + 0x4000'0000;
+	if (u32(position) >= 0x8000'0000)
+		return 0x00;
+
+	// detent 0 is home, the others alternate
+	u32 const detent = u32(position >> 32) % DISC_DETENTS;
+	return !detent ? 0x03 : BIT(detent, 0) ? 0x02 : 0x01;
 }
 
 class nsmf8_state : public driver_device
@@ -291,13 +296,12 @@ TIMER_CALLBACK_MEMBER(nsmf8_state::motor_tick)
 		bool const select = BIT(m_motor_lines, 2 * i + 1);
 		bool const strobe = BIT(m_motor_lines, 2 * i);
 
-		s32 target = 0;
-		if (!strobe)
-			target = select ? -DISC_SPEED : DISC_SPEED;
+		// The ROM only selects reverse for a few milliseconds to stop a disc, so it is
+		// treated as a brake and the disc never turns backwards.
+		s32 const target = (strobe || select) ? 0 : DISC_SPEED;
 
 		s32 &velocity = m_disc_velocity[i];
-		bool const against_motion = (velocity != 0) && ((velocity < 0) != (target < 0));
-		velocity = move_towards(velocity, target, ((target == 0) || against_motion) ? DISC_BRAKE[i] : DISC_ACCEL[i]);
+		velocity = move_towards(velocity, target, target ? DISC_ACCEL[i] : DISC_BRAKE[i]);
 		m_disc_angle[i] += u32(velocity);
 
 		if (select && strobe && (velocity == 0))
