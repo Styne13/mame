@@ -21,7 +21,7 @@ PCB markings: Ersatzteil-Nr. 111 147, Sach-Nr. 217 438.
   | [74LS244]? [74LS245]? [74LS244]?                      [74LS374] [74LS374] [74LS374]?         |
   |=== edge connector 01 (31pin)================================edge connector 02 (49 pin)=======|
 
-TODO: Peripheral decoding is incomplete: Hopper, other input bits. Top disc position after a kick. Clock frequency has to be validated on the board. Identify external inerrupt source for F3853.
+TODO: Peripheral decoding is incomplete: Other input bits. Top disc position after a kick. Clock frequency has to be validated on the board. Identify external inerrupt source for F3853.
 
 *******************************************************************************/
 
@@ -118,9 +118,12 @@ public:
 		m_display(*this, "display"),
 		m_tones(*this, "tone%u", 0U),
 		m_buttons(*this, "BUTTONS"),
+		m_payout(*this, "PAYOUT"),
+		m_tubes(*this, "TUBES"),
 		m_risk_lamps(*this, "lamp_risk%u", 1U),
 		m_start_lamp(*this, "lamp_start"),
-		m_stop_lamp(*this, "lamp_stop")
+		m_stop_lamp(*this, "lamp_stop"),
+		m_payout_coils(*this, "coil_payout%u", 0U)
 	{ }
 
 	void nsmf8(machine_config &config) ATTR_COLD;
@@ -137,9 +140,12 @@ private:
 	required_device<pwm_display_device> m_display;
 	required_device_array<beep_device, 8> m_tones;
 	required_ioport m_buttons;
+	required_ioport m_payout;
+	required_ioport m_tubes;
 	output_finder<13> m_risk_lamps;
 	output_finder<> m_start_lamp;
 	output_finder<> m_stop_lamp;
+	output_finder<3> m_payout_coils;
 
 	u8 m_digit_select = 7;
 	u8 m_segments[2] = { 0xff, 0xff };
@@ -243,6 +249,26 @@ static INPUT_PORTS_START( nsmf8 )
 	PORT_BIT( 0x3f, IP_ACTIVE_HIGH, IPT_UNUSED )
 	PORT_BIT( 0x40, IP_ACTIVE_HIGH, IPT_START1 ) // also stops the discs
 	PORT_BIT( 0x80, IP_ACTIVE_HIGH, IPT_GAMBLE_D_UP ) // risk ladder
+
+	PORT_START("PAYOUT")
+	PORT_BIT( 0xfd, IP_ACTIVE_HIGH, IPT_UNUSED )
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_GAMBLE_PAYOUT )
+
+	PORT_START("TUBES")
+	PORT_CONFNAME( 0x01, 0x01, "1 DM and 10 Pf tube level" )
+	PORT_CONFSETTING(    0x00, "Low" )
+	PORT_CONFSETTING(    0x01, "OK" )
+	PORT_CONFNAME( 0x02, 0x02, "5 DM tube level" )
+	PORT_CONFSETTING(    0x00, "Low" )
+	PORT_CONFSETTING(    0x02, "OK" )
+	PORT_CONFNAME( 0x04, 0x04, "2 DM tube level" )
+	PORT_CONFSETTING(    0x00, "Low" )
+	PORT_CONFSETTING(    0x04, "OK" )
+	PORT_BIT( 0x78, IP_ACTIVE_HIGH, IPT_UNUSED )
+	// the ROM does not pay out without this input, its source is unknown
+	PORT_CONFNAME( 0x80, 0x80, "Payout enable" )
+	PORT_CONFSETTING(    0x00, DEF_STR( Off ) )
+	PORT_CONFSETTING(    0x80, DEF_STR( On ) )
 INPUT_PORTS_END
 
 
@@ -354,13 +380,27 @@ u8 nsmf8_state::port0_r()
 	// Port 1 bits 3-4 select the input group.
 	u32 const group = BIT(m_port1, 3, 2);
 	u8 data = m_inputs[group];
-	if (group == 1)
+	switch (group)
+	{
+	case 0:
+		data |= m_tubes->read();
+		break;
+	case 1:
 		data |= m_buttons->read();
+		break;
+	case 2:
+		data |= m_payout->read();
+		break;
+	}
 	return data;
 }
 
 void nsmf8_state::digit_select_w(u8 data)
 {
+	// bits 0-2 = payout coils: 5 DM = 0 and 1, 2 DM = 0 and 2, 1 DM = 1, 10 Pf = 2
+	for (u32 i = 0; i < 3; i++)
+		m_payout_coils[i] = BIT(data, i);
+
 	m_digit_select = BIT(data, 4, 3);
 	update_display();
 }
