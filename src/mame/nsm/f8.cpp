@@ -7,6 +7,7 @@ F8 Hardware:
 - 3x2KB EPROMs for program code (A6, A7, A8)
 - Fairchild F3853 SMI for I/O and interrupt handling
 - GI ER1400 serial EAROM (100x14 bits)
+- MK50240 top octave sound generator on 2nd pcb
 
 PCB markings: Ersatzteil-Nr. 111 147, Sach-Nr. 217 438.
 
@@ -20,7 +21,7 @@ PCB markings: Ersatzteil-Nr. 111 147, Sach-Nr. 217 438.
   | [74LS244]? [74LS245]? [74LS244]?                      [74LS374] [74LS374] [74LS374]?         |
   |=== edge connector 01 (31pin)================================edge connector 02 (49 pin)=======|
 
-TODO: Peripheral decoding is incomplete: Hopper, latch at 0x9000, other input bits. Top disc position after a kick. Clock frequency has to be validated on the board. Identify external inerrupt source for F3853.
+TODO: Peripheral decoding is incomplete: Hopper, other input bits. Top disc position after a kick. Clock frequency has to be validated on the board. Identify external inerrupt source for F3853.
 
 *******************************************************************************/
 
@@ -33,7 +34,10 @@ TODO: Peripheral decoding is incomplete: Hopper, latch at 0x9000, other input bi
 #include "machine/clock.h"
 #include "machine/er1400.h"
 #include "machine/f3853.h"
+#include "sound/beep.h"
 #include "video/pwm.h"
+
+#include "speaker.h"
 
 #include <algorithm>
 
@@ -69,6 +73,10 @@ constexpr s32 DISC_ACCEL[4] = { DISC_SPEED / 60, DISC_SPEED / 60, DISC_SPEED / 6
 // The ROM commands the stop when a disc reaches its target and faults if the disc runs on, so
 // the reverse torque has to stop it within a small fraction of a detent.
 constexpr s32 DISC_BRAKE[4] = { DISC_SPEED / 2, DISC_SPEED / 2, DISC_SPEED / 2, DISC_SPEED / 60 };
+
+// The latch at 0x9000 drives a top octave sound generator (MK50240).
+constexpr u32 TONE_CLOCK = 128'700;
+constexpr u32 TONE_DIVIDERS[8] = { 478, 426, 379, 358, 319, 284, 253, 239 };
 
 constexpr s32 move_towards(s32 value, s32 target, s32 step)
 {
@@ -108,6 +116,7 @@ public:
 		m_f3853(*this, "f3853"),
 		m_earom(*this, "earom"),
 		m_display(*this, "display"),
+		m_tones(*this, "tone%u", 0U),
 		m_buttons(*this, "BUTTONS"),
 		m_risk_lamps(*this, "lamp_risk%u", 1U),
 		m_start_lamp(*this, "lamp_start"),
@@ -126,6 +135,7 @@ private:
 	required_device<f3853_device> m_f3853;
 	required_device<er1400_device> m_earom;
 	required_device<pwm_display_device> m_display;
+	required_device_array<beep_device, 8> m_tones;
 	required_ioport m_buttons;
 	output_finder<13> m_risk_lamps;
 	output_finder<> m_start_lamp;
@@ -168,6 +178,7 @@ private:
 	void update_risk_lamps();
 	void lamps_w(u8 data);
 	void update_lamps();
+	void sound_w(u8 data);
 };
 
 void nsmf8_state::machine_start()
@@ -206,6 +217,7 @@ void nsmf8_state::nsmf8_mem(address_map &map)
 	map(0x3000, 0x3000).w(FUNC(nsmf8_state::segments_w<1>));
 	map(0x5000, 0x5000).w(FUNC(nsmf8_state::digit_select_w));
 	map(0x7000, 0x7000).w(FUNC(nsmf8_state::risk_ladder_w));
+	map(0x9000, 0x9000).w(FUNC(nsmf8_state::sound_w));
 }
 
 void nsmf8_state::nsmf8_io(address_map &map)
@@ -413,6 +425,12 @@ void nsmf8_state::update_lamps()
 	m_stop_lamp = BIT(m_lamp_data, 3);
 }
 
+void nsmf8_state::sound_w(u8 data)
+{
+	for (u32 i = 0; i < 8; i++)
+		m_tones[i]->set_state(BIT(data, i));
+}
+
 void nsmf8_state::nsmf8(machine_config &config)
 {
 	// Separate 3850 CPU and 3853 SMI.
@@ -432,6 +450,10 @@ void nsmf8_state::nsmf8(machine_config &config)
 	m_display->set_segmask(0x1ff, 0x7f);
 	m_display->set_segmask(0x1e0, 0xff); // credit digits have a decimal point
 	config.set_default_layout(layout_nsmf8);
+
+	SPEAKER(config, "mono").front_center();
+	for (u32 i = 0; i < 8; i++)
+		BEEP(config, m_tones[i], TONE_CLOCK / TONE_DIVIDERS[i]).add_route(ALL_OUTPUTS, "mono", 0.12);
 }
 
 ROM_START( rtduplex )
@@ -449,4 +471,4 @@ ROM_END
 *******************************************************************************/
 
 //   YEAR  NAME       PARENT  MACHINE    INPUT      CLASS           INIT        COMPANY, FULLNAME, FLAGS
-GAMEL( 1981, rtduplex, 0, nsmf8, nsmf8, nsmf8_state, empty_init, ROT0, "NSM", "Rotamint Duplex", MACHINE_NOT_WORKING | MACHINE_NO_SOUND_HW | MACHINE_MECHANICAL | MACHINE_REQUIRES_ARTWORK, layout_rtduplex)
+GAMEL( 1981, rtduplex, 0, nsmf8, nsmf8, nsmf8_state, empty_init, ROT0, "NSM", "Rotamint Duplex", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_SOUND | MACHINE_MECHANICAL | MACHINE_REQUIRES_ARTWORK, layout_rtduplex)
