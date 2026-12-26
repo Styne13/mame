@@ -129,6 +129,7 @@ public:
 	void nsmf8(machine_config &config) ATTR_COLD;
 
 	DECLARE_INPUT_CHANGED_MEMBER(coin_inserted);
+	DECLARE_INPUT_CHANGED_MEMBER(power_off);
 
 protected:
 	virtual void machine_start() override ATTR_COLD;
@@ -157,6 +158,10 @@ private:
 	u8 m_coin_step = 0;
 	bool m_coin_active = false;
 
+	emu_timer *m_power_timer = nullptr;
+	bool m_earom_clock = false;
+	bool m_earom_shifting = false;
+
 	u8 m_risk_ladder_data = 0;
 	u8 m_lamp_data = 0;
 
@@ -166,6 +171,7 @@ private:
 
 
 	TIMER_CALLBACK_MEMBER(coin_step);
+	TIMER_CALLBACK_MEMBER(power_down);
 	void set_coin_lanes(u8 state);
 
 	TIMER_CALLBACK_MEMBER(motor_tick);
@@ -196,6 +202,8 @@ void nsmf8_state::machine_start()
 	save_item(NAME(m_coin_type));
 	save_item(NAME(m_coin_step));
 	save_item(NAME(m_coin_active));
+	save_item(NAME(m_earom_clock));
+	save_item(NAME(m_earom_shifting));
 	save_item(NAME(m_risk_ladder_data));
 	save_item(NAME(m_lamp_data));
 	save_item(NAME(m_motor_lines));
@@ -203,6 +211,7 @@ void nsmf8_state::machine_start()
 	save_item(NAME(m_disc_velocity));
 
 	m_coin_timer = timer_alloc(FUNC(nsmf8_state::coin_step), this);
+	m_power_timer = timer_alloc(FUNC(nsmf8_state::power_down), this);
 	timer_alloc(FUNC(nsmf8_state::motor_tick), this)->adjust(attotime::from_msec(1), 0, attotime::from_msec(1));
 	machine().save().register_postload(save_prepost_delegate(FUNC(nsmf8_state::update_risk_lamps), this));
 	update_risk_lamps();
@@ -269,6 +278,9 @@ static INPUT_PORTS_START( nsmf8 )
 	PORT_CONFNAME( 0x80, 0x80, "Payout enable" )
 	PORT_CONFSETTING(    0x00, DEF_STR( Off ) )
 	PORT_CONFSETTING(    0x80, DEF_STR( On ) )
+
+	PORT_START("POWER")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_POWER_OFF ) PORT_NAME("Power Off (save to EAROM)") PORT_TOGGLE PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(nsmf8_state::power_off), 0)
 INPUT_PORTS_END
 
 
@@ -281,6 +293,35 @@ INPUT_CHANGED_MEMBER(nsmf8_state::coin_inserted)
 		m_coin_active = true;
 		m_coin_timer->adjust(attotime::zero);
 	}
+}
+
+INPUT_CHANGED_MEMBER(nsmf8_state::power_off)
+{
+	if (newval)
+	{
+		// the ROM needs about 150 ms to save
+		m_inputs[2] |= 0x80;
+		m_power_timer->adjust(attotime::from_msec(500));
+	}
+	else
+	{
+		m_power_timer->adjust(attotime::never);
+		m_inputs[2] &= 0x7f;
+		m_maincpu->set_input_line(INPUT_LINE_RESET, CLEAR_LINE);
+	}
+}
+
+TIMER_CALLBACK_MEMBER(nsmf8_state::power_down)
+{
+	// keep the CPU off, or it would restore and erase the EAROM again
+	m_maincpu->set_input_line(INPUT_LINE_RESET, ASSERT_LINE);
+
+	motor_lines_w(0xff);
+	sound_w(0);
+	lamps_w(0);
+	risk_ladder_w(0);
+	digit_select_w(0);
+	m_display->matrix(0, 0);
 }
 
 void nsmf8_state::set_coin_lanes(u8 state)
@@ -357,22 +398,34 @@ void nsmf8_state::port1_w(u8 data)
 
 	// BIT 6 = clock, bits 0-2 = command
 	u8 const command = BIT(~data, 0, 3);
+	bool clock = BIT(data, 6);
 
-	if (BIT(data, 6))
+	if (clock)
 		LOGMASKED(LOG_GENERAL, "%s: ER1400 port-1 edge command=%u data=%u\n", machine().describe_context(), command, BIT(~data, 7));
 
 	m_earom->c1_w(BIT(~data, 2));
 	m_earom->c2_w(BIT(~data, 1));
 	m_earom->c3_w(BIT(~data, 0));
-	m_earom->data_w(BIT(~data, 7));
-	m_earom->clock_w(BIT(data, 6));
+	// release the data line while the ER1400 drives it
+	m_earom->data_w((command == 5) ? 1 : BIT(~data, 7));
+
+	// hold back the first clock of a shift out sequence (see the notes at the top)
+	bool const rising = clock && !m_earom_clock;
+	m_earom_clock = clock;
+	if (command != 5)
+		m_earom_shifting = false;
+	else if (rising && !m_earom_shifting)
+	{
+		m_earom_shifting = true;
+		clock = false;
+	}
+	m_earom->clock_w(clock);
 }
 
 u8 nsmf8_state::port1_r()
 {
-	// Port pins read back as the output latch, wire-ANDed with external drivers.
-	// Bit 4 is shared with the EAROM data line.
-	return m_port1 & (0xef | (m_earom->data_r() << 4));
+	// Port pins read back as the output latch.
+	return m_port1;
 }
 
 u8 nsmf8_state::port0_r()
@@ -392,6 +445,10 @@ u8 nsmf8_state::port0_r()
 		data |= m_payout->read();
 		break;
 	}
+
+	// the EAROM data replaces bit 0 while it is shifted out, inverted as on the way in
+	if (BIT(~m_port1, 0, 3) == 5)
+		data = (data & 0xfe) | (m_earom->data_r() ^ 1);
 	return data;
 }
 
